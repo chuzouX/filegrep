@@ -5,7 +5,7 @@
 在界面里高亮标出，并可一键在 Finder 中定位。
 
 支持 Office、PDF、SQLite/Access、压缩包、邮件、电子书、源码与任意二进制。
-解析层基于成熟开源库，界面基于 PySide6，浅色清爽风格，无 emoji。
+解析层基于成熟开源库，界面基于 PySide6，浅色 / 暗色外观自动跟随系统（Windows、macOS），无 emoji。
 
 ![搜索结果](docs/screenshot-search.png)
 
@@ -22,11 +22,13 @@ FileGrep 把这些格式统一抽成带**结构定位信息**的文本，再跑�
 
 ## 快速开始
 
+**macOS / Linux**
+
 ```bash
 git clone https://github.com/EvanYzl/filegrep.git
 cd filegrep
 
-# macOS 双击启动（首次会自动建 venv 并装依赖）
+# 双击启动（首次会自动建 venv 并装依赖）
 ./run.command
 
 # 或者手动
@@ -38,7 +40,29 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/python -m filegrep "张三|138\d{8}" ~/Downloads
 ```
 
+**Windows**
+
+```bat
+git clone https://github.com/EvanYzl/filegrep.git
+cd filegrep
+
+REM 双击 run.bat（首次会自动建 .venv 并装依赖）
+run.bat
+
+REM 或者手动
+py -3 -m venv --system-site-packages .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python -m filegrep --gui
+
+REM 命令行
+.venv\Scripts\python -m filegrep "张三|138\d{8}" %USERPROFILE%\Downloads
+```
+
 也可以 `pip install -e .` 之后直接用 `filegrep`（命令行）和 `filegrep-gui`（界面）。
+
+Windows 备注：界面明暗外观跟随系统设置；7-Zip 会自动在 PATH 和 `Program Files\7-Zip` 下探测；
+目录联接（junction）与符号链接默认不跟随，避免重复扫描和成环；隐藏属性文件与点文件一样受
+「包含隐藏文件」开关控制；系统目录（`$RECYCLE.BIN`、`System Volume Information` 等）默认排除。
 
 ---
 
@@ -101,11 +125,11 @@ big.log · 文件内筛选：request；排除 user=u7
 | `⌘L` / `Ctrl+L` | 聚焦目录输入框 |
 | `Enter`（正则框内） | 开始搜索 |
 | `F3` / `⇧F3` | 下一个 / 上一个命中 |
-| `⌘⇧R` | 在 Finder 中定位当前文件 |
-| `⌘O` | 用系统默认程序打开当前文件 |
-| `⌘1` / `⌘2` | 切换「结果 / 文件」 |
-| `⌘3` / `⌘4` | 切换「文本预览 / 数据库」 |
-| `⌘Enter`（SQL 框内） | 执行 SQL |
+| `⌘⇧R` / `Ctrl+Shift+R` | 在访达 / 资源管理器中定位当前文件 |
+| `⌘O` / `Ctrl+O` | 用系统默认程序打开当前文件 |
+| `⌘1` / `⌘2` / `Ctrl+1` / `Ctrl+2` | 切换「结果 / 文件」 |
+| `⌘3` / `⌘4` / `Ctrl+3` / `Ctrl+4` | 切换「文本预览 / 数据库」 |
+| `⌘Enter` / `Ctrl+Enter`（SQL 框内） | 执行 SQL |
 | `Esc` | 停止搜索 |
 
 ---

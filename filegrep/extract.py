@@ -21,6 +21,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -1104,7 +1105,10 @@ def extract_mdb(src: Source, ctx: ExtractContext) -> Document:
     exe = shutil.which("mdb-tables") or shutil.which("mdb-export")
     if not exe:
         doc = _strings_document(src, ctx, kind="mdb")
-        doc.warning = "未安装 mdbtools（brew install mdbtools），仅做原始字符串扫描"
+        hint = ("brew install mdbtools" if sys.platform == "darwin"
+                else "可从 MSYS2 / Cygwin 安装，或先导出为 CSV"
+                if os.name == "nt" else "apt install mdbtools")
+        doc.warning = f"未安装 mdbtools（{hint}），仅做原始字符串扫描"
         return doc
     with src.materialized() as path:
         out = _run(["mdb-tables", "-1", path], ctx.timeout).decode("utf-8", "replace").splitlines()

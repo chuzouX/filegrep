@@ -38,6 +38,25 @@ __all__ = ["install", "BACKENDS", "available_backends"]
 BACKENDS: Dict[str, str] = {}
 
 
+def find_7z() -> Optional[str]:
+    """定位 7-Zip 可执行文件：先 PATH，再 Windows 常见安装目录。"""
+    for name in ("7zz", "7z", "7za"):
+        exe = shutil.which(name)
+        if exe:
+            return exe
+    if os.name == "nt":
+        bases = [os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"),
+                 os.environ.get("ProgramFiles(x86)")]
+        for base in bases:
+            if not base:
+                continue
+            for name in ("7z.exe", "7za.exe"):
+                exe = os.path.join(base, "7-Zip", name)
+                if os.path.isfile(exe):
+                    return exe
+    return None
+
+
 def _try_import(name: str):
     try:
         return __import__(name)
@@ -78,8 +97,9 @@ def available_backends() -> Dict[str, str]:
     else:
         out["pdf"] = "none"
     out["xls"] = "xlrd" if _try_import("xlrd") else "none"
-    out["7z"] = "py7zr" if _py7zr else ("7zz" if shutil.which("7zz") else "none")
-    out["rar"] = "rarfile" if _rarfile else ("7zz" if shutil.which("7zz") else "none")
+    seven = "7z" if find_7z() else "none"
+    out["7z"] = "py7zr" if _py7zr else seven
+    out["rar"] = "rarfile" if _rarfile else seven
     out["msg"] = "extract-msg" if _extract_msg else "none"
     out["doc/rtf"] = "textutil" if shutil.which("textutil") else "none"
     out["mdb"] = "mdbtools" if shutil.which("mdb-tables") else "none"
@@ -484,9 +504,9 @@ def _recursable(suffix: str) -> bool:
 
 
 def _archive_members_via_7zz(src: Source, ctx: ExtractContext, b: TextBuilder) -> int:
-    exe = shutil.which("7zz") or shutil.which("7z")
+    exe = find_7z()
     if not exe:
-        raise ExtractError("需要 7zz 或 py7zr")
+        raise ExtractError("需要 7-Zip（7z.exe）或 py7zr")
     with src.materialized() as path:
         listing = subprocess.run([exe, "l", "-ba", "-slt", path], capture_output=True, timeout=ctx.timeout)
         names: List[str] = []
@@ -543,7 +563,7 @@ def archive_document(src: Source, ctx: ExtractContext) -> Document:
     if members == 0 and suffix in (".7z", ".rar", ".xz", ".tgz", ".bz2", ".tar"):
         try:
             members = _archive_members_via_7zz(src, ctx, b)
-            BACKENDS["7z" if suffix == ".7z" else "rar"] = "7zz"
+            BACKENDS["7z" if suffix == ".7z" else "rar"] = "7z"
         except Exception as e:
             raise ExtractError(f"无法解压 {suffix}: {e}")
     if not len(b):

@@ -83,7 +83,22 @@ def _highlight(text: str, hit, color: bool) -> str:
     return text[:rel] + _COLORS["match"] + text[rel:rel + n] + _COLORS["reset"] + text[rel + n:]
 
 
+def _harden_console() -> None:
+    """Windows 管道/重定向默认走 ANSI 代码页，输出非本地字符会抛 UnicodeEncodeError。"""
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                              # noqa: BLE001
+            pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _harden_console()
     args = build_parser().parse_args(argv)
 
     if args.list_types:
@@ -149,13 +164,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _coords_mode(args, cfg, paths)
 
     color = not args.no_color and sys.stdout.isatty()
+    err_color = not args.no_color and sys.stderr.isatty()
     if args.json:
         collected = []
+
+    def _dim(text: str) -> str:
+        return f"{_COLORS['dim']}{text}{_COLORS['reset']}" if err_color else text
 
     def on_event(kind: str, payload) -> None:
         if kind == "encrypted":
             if args.stats:
-                print(f"{_COLORS['dim']}加密跳过 {payload.display_name}{_COLORS['reset']}", file=sys.stderr)
+                print(_dim(f"加密跳过 {payload.display_name}"), file=sys.stderr)
             return
         if kind in ("file", "skip"):
             fr = payload
@@ -178,13 +197,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(fr.display_name)
                 elif not args.count:
                     for h in fr.hits:
-                        loc = f"{_COLORS['path']}{fr.display_name}{_COLORS['reset']}:{h.line_no}:{h.col + 1}"
-                        lab = f"{_COLORS['dim']}[{h.label}]{_COLORS['reset']}" if h.label else ""
+                        if color:
+                            loc = (f"{_COLORS['path']}{fr.display_name}{_COLORS['reset']}"
+                                   f":{h.line_no}:{h.col + 1}")
+                            lab = (f"{_COLORS['dim']}[{h.label}]{_COLORS['reset']}"
+                                   if h.label else "")
+                        else:
+                            loc = f"{fr.display_name}:{h.line_no}:{h.col + 1}"
+                            lab = f"[{h.label}]" if h.label else ""
                         print(f"{loc}: {lab} {_highlight(h.line_text.strip(), h, color)}")
             elif fr.error and args.stats:
-                print(f"{_COLORS['dim']}跳过 {fr.display_name}: {fr.error}{_COLORS['reset']}", file=sys.stderr)
+                print(_dim(f"跳过 {fr.display_name}: {fr.error}"), file=sys.stderr)
         elif kind == "log" and args.stats:
-            print(f"{_COLORS['dim']}{payload}{_COLORS['reset']}", file=sys.stderr)
+            print(_dim(str(payload)), file=sys.stderr)
 
     engine = SearchEngine(cfg)
     report = engine.run(on_event)

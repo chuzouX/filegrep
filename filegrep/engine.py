@@ -40,7 +40,30 @@ HARD_HITS_PER_FILE = 1_000_000
 DEFAULT_EXCLUDES = [
     "**/.git/**", "**/.svn/**", "**/.hg/**", "**/node_modules/**", "**/__pycache__/**",
     "**/.venv/**", "**/venv/**", "**/.idea/**", "**/.mypy_cache/**", "**/.DS_Store",
+    # Windows 系统目录/文件：无读取权限或是分页/休眠文件，扫描只会产生错误
+    "$RECYCLE.BIN", "System Volume Information", "$WinREAgent",
+    "pagefile.sys", "hiberfil.sys", "swapfile.sys", "DumpStack.log.tmp",
 ]
+
+# Windows 文件属性（st_file_attributes），其它平台取不到时为 0
+_FILE_ATTRIBUTE_HIDDEN = 0x2
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _file_attributes(st) -> int:
+    return getattr(st, "st_file_attributes", 0)
+
+
+def _stat_key(st, path: str):
+    """文件/目录去重键。
+
+    Windows 的 scandir 缓存不带文件 ID（st_ino 恒为 0），FAT/exFAT 上也可能取不到，
+    这时退化成规范化路径，避免把所有文件当成同一个而漏扫。
+    """
+    if getattr(st, "st_ino", 0):
+        return (st.st_dev, st.st_ino)
+    return ("path", os.path.normcase(path))
+
 
 # 只给「解析昂贵」的格式做缓存；纯文本重解析比读缓存更快
 CACHE_SUFFIXES = {
@@ -264,7 +287,7 @@ def iter_files(cfg: SearchConfig) -> Iterator[Tuple[str, str, int, int, Optional
             return None
         if st.st_size > cfg.max_file_size:
             return None
-        key = (st.st_dev, st.st_ino)
+        key = _stat_key(st, path)
         if key in seen:
             return None
         seen.add(key)
@@ -295,6 +318,12 @@ def iter_files(cfg: SearchConfig) -> Iterator[Tuple[str, str, int, int, Optional
             continue
         if not os.path.isdir(root):
             continue
+        seen_dirs = set()
+        try:
+            st0 = os.stat(root)
+            seen_dirs.add(_stat_key(st0, root))
+        except OSError:
+            pass
         stack = [root]
         while stack:
             d = stack.pop()
@@ -306,18 +335,33 @@ def iter_files(cfg: SearchConfig) -> Iterator[Tuple[str, str, int, int, Optional
             subdirs = []
             for ent in entries:
                 try:
-                    is_dir = ent.is_dir(follow_symlinks=cfg.follow_symlinks)
+                    st = ent.stat(follow_symlinks=cfg.follow_symlinks)
                 except OSError:
                     continue
+                attrs = _file_attributes(st)
+                if not cfg.include_hidden and attrs & _FILE_ATTRIBUTE_HIDDEN:
+                    continue                       # Windows 隐藏属性与点文件同等对待
                 rel = os.path.relpath(ent.path, root)
-                if is_dir:
+                if _statmod.S_ISDIR(st.st_mode):
+                    # 目录联接（junction）/挂载点默认跳过，否则会重复扫描甚至成环
+                    if attrs & _FILE_ATTRIBUTE_REPARSE_POINT and not cfg.follow_symlinks:
+                        continue
+                    # Windows 的 scandir 缓存里没有文件 ID（st_ino 恒为 0），
+                    # 目录要靠完整 stat 才能识别是否已经走过
+                    try:
+                        dst = os.stat(ent.path, follow_symlinks=cfg.follow_symlinks)
+                    except OSError:
+                        continue
+                    if not cfg.include_hidden and \
+                            _file_attributes(dst) & _FILE_ATTRIBUTE_HIDDEN:
+                        continue
+                    dkey = _stat_key(dst, ent.path)
+                    if dkey in seen_dirs:
+                        continue
+                    seen_dirs.add(dkey)
                     if _is_excluded(rel.replace(os.sep, "/"), ent.name, cfg.exclude_globs):
                         continue
                     subdirs.append(ent.path)
-                    continue
-                try:
-                    st = ent.stat(follow_symlinks=cfg.follow_symlinks)
-                except OSError:
                     continue
                 r = keep(ent.path, rel, st)
                 if not r:
