@@ -10,7 +10,8 @@
 ----
 * 双击命中：预览跳到该位置并高亮，全部命中淡黄、当前命中橙红
 * 滚动到底部：自动加载下一段（超大文件也能顺畅滑动）
-* ⌘Shift+R 在 Finder 中显示，⌘O 用系统程序打开，F3 / ⇧F3 上下一个命中
+* ⌘Shift+R / Ctrl+Shift+R 在访达 / 资源管理器中显示，⌘O / Ctrl+O 用系统程序打开，
+  F3 / ⇧F3 上下一个命中
 * 选中 .db/.sqlite：右侧「数据库」页自动可用，写 SQL、点表名、导出结果
 """
 
@@ -23,13 +24,14 @@ import re
 import sqlite3
 import subprocess
 import sys
+from string import Template
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import (QFileInfo, QObject, QRect, QSettings, QSize, Qt, QThread,
                             QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetrics, QIcon,
-                           QKeySequence, QPainter, QPalette, QShortcut, QTextCharFormat,
-                           QTextCursor)
+from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetrics,
+                           QGuiApplication, QIcon, QKeySequence, QPainter, QPalette,
+                           QShortcut, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QFileDialog, QFileIconProvider, QHBoxLayout, QHeaderView,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -48,66 +50,196 @@ from .extract import ExtractContext, supported_suffixes
 APP_NAME = "FileGrep"
 APP_TITLE = "FileGrep · 全格式文件检索 / 浏览 / 数据库查询"
 
+IS_MAC = sys.platform == "darwin"
+IS_WIN = os.name == "nt"
+MOD = "⌘" if IS_MAC else "Ctrl"
+REVEAL_LABEL = ("在访达中显示" if IS_MAC
+                else "在资源管理器中显示" if IS_WIN
+                else "在文件管理器中显示")
+
+# 命中底色用浅色标签 + 深色文字，在明暗两种主题下都清晰可读
 HIT_BG = QColor("#fdf3d3")
 HIT_FG = QColor("#4a3f18")
 CUR_BG = QColor("#ffd28a")
 CUR_FG = QColor("#4a3200")
 
-# 清爽风：白面板 + 淡灰分隔 + 低饱和蓝作为唯一强调色
-STYLE = """
-QMainWindow, QDialog { background: #fbfcfd; }
-QStatusBar { background: #fbfcfd; color: #6b7280; }
+# 语义化配色：同一份样式表模板按 token 生成明/暗两套，避免出现
+# "浅色背景 + 系统暗色白字" 这类不可读组合。
+THEMES: Dict[str, Dict[str, str]] = {
+    "light": {
+        "window": "#fbfcfd", "text": "#1f2328", "text_soft": "#37414b",
+        "muted": "#6b7280", "dim": "#aab1b9", "border": "#e6eaef",
+        "border_soft": "#e3e8ee", "border_strong": "#d2dbe4", "gridline": "#eef1f5",
+        "surface": "#ffffff", "surface_alt": "#f8fafc", "surface_dim": "#f7f9fb",
+        "hover": "#f5f8fb", "hover_menu": "#eef3f9", "pressed": "#eef2f7",
+        "focus": "#a9c4e2", "sel_bg": "#e8f0fa", "sel_input_bg": "#cfe3ff",
+        "sel_fg": "#1f2328", "accent": "#5b8fc9", "accent_hover": "#4f83bd",
+        "accent_pressed": "#4577ad", "accent_off": "#c6d6e8", "tab_accent": "#3f6ea8",
+        "progress_bg": "#edf1f6", "progress": "#9dbde0", "tool_fg": "#5f6b76",
+        "tool_hover": "#f1f5f9", "chip_bg": "#eef3f9", "chip_border": "#dbe4ee",
+        "chip_fg": "#33475b", "chip_hover": "#e3ecf6", "chip_border_h": "#c9d8e8",
+        "chip2_bg": "#fdeeee", "chip2_border": "#f2d4d4", "chip2_fg": "#a03a3a",
+        "chip2_hover": "#fbdede", "chip2_border_h": "#e9c2c2", "title_fg": "#55606b",
+        "tooltip_bg": "#fffef7", "tooltip_fg": "#37414b",
+        "gutter_bg": "#f8fafc", "gutter_fg": "#b3b9c0",
+        "link": "#3f6ea8", "err_fg": "#c5221f", "warn_fg": "#b06000",
+        "alt_base": "#f8fafc", "mid": "#e6eaef", "shadow": "#c9d0d8", "dark": "#d2dbe4",
+    },
+    "dark": {
+        "window": "#1e1f22", "text": "#e6e8eb", "text_soft": "#c9ced6",
+        "muted": "#9aa4b1", "dim": "#6b7480", "border": "#333841",
+        "border_soft": "#343a43", "border_strong": "#444c57", "gridline": "#2d323a",
+        "surface": "#232529", "surface_alt": "#262a30", "surface_dim": "#1b1c1f",
+        "hover": "#2b3037", "hover_menu": "#2d323a", "pressed": "#333a43",
+        "focus": "#4b6d92", "sel_bg": "#2f4661", "sel_input_bg": "#2f4661",
+        "sel_fg": "#eef2f7", "accent": "#5b8fc9", "accent_hover": "#6a9ad0",
+        "accent_pressed": "#4f83bd", "accent_off": "#3c4a5c", "tab_accent": "#9cc0e8",
+        "progress_bg": "#2d323a", "progress": "#5b8fc9", "tool_fg": "#aeb7c2",
+        "tool_hover": "#2b3037", "chip_bg": "#2b3542", "chip_border": "#3a485a",
+        "chip_fg": "#b9cee6", "chip_hover": "#33404f", "chip_border_h": "#46586e",
+        "chip2_bg": "#3a2a2a", "chip2_border": "#55393a", "chip2_fg": "#e0a3a3",
+        "chip2_hover": "#463131", "chip2_border_h": "#6b4647", "title_fg": "#aab3bd",
+        "tooltip_bg": "#2b3037", "tooltip_fg": "#e6e8eb",
+        "gutter_bg": "#262a30", "gutter_fg": "#6b7480",
+        "link": "#8ab4e8", "err_fg": "#ff8a80", "warn_fg": "#e0b268",
+        "alt_base": "#262a30", "mid": "#333841", "shadow": "#131416", "dark": "#191a1d",
+    },
+}
+
+_STYLE_TEMPLATE = Template("""
+QMainWindow, QDialog { background: $window; color: $text; }
+QStatusBar { background: $window; color: $muted; }
 QStatusBar::item { border: none; }
-QMenuBar { background: #fbfcfd; color: #37414b; }
+QMenuBar { background: $window; color: $text_soft; }
 QMenuBar::item { padding: 4px 10px; background: transparent; }
-QMenuBar::item:selected { background: #eef3f9; border-radius: 5px; }
-QMenu { background: #ffffff; border: 1px solid #e6eaef; padding: 4px; }
+QMenuBar::item:selected { background: $hover_menu; border-radius: 5px; }
+QMenu { background: $surface; border: 1px solid $border; padding: 4px; color: $text; }
 QMenu::item { padding: 5px 22px 5px 14px; border-radius: 5px; }
-QMenu::item:selected { background: #eef3f9; }
-QLineEdit, QComboBox, QSpinBox { background: #ffffff; border: 1px solid #e3e8ee;
-    border-radius: 7px; padding: 4px 9px; min-height: 20px; selection-background-color: #cfe3ff;
-    selection-color: #1f2328; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #a9c4e2; }
-QLineEdit:disabled, QComboBox:disabled { color: #aab1b9; background: #f7f9fb; }
-QPushButton { background: #ffffff; border: 1px solid #e3e8ee; border-radius: 7px;
-    padding: 4px 14px; color: #2b3238; min-height: 20px; }
-QPushButton:hover { background: #f5f8fb; border-color: #d2dbe4; }
-QPushButton:pressed { background: #eef2f7; }
-QPushButton:disabled { color: #b3b9c0; background: #f8fafc; border-color: #eceff3; }
-QPushButton#primary { background: #5b8fc9; border: 1px solid #5b8fc9; color: #ffffff; }
-QPushButton#primary:hover { background: #4f83bd; border-color: #4f83bd; }
-QPushButton#primary:pressed { background: #4577ad; }
-QPushButton#primary:disabled { background: #c6d6e8; border-color: #c6d6e8; color: #ffffff; }
-QTreeWidget, QListWidget, QTableWidget, QTextBrowser, QPlainTextEdit {
-    background: #ffffff; border: 1px solid #e6eaef; border-radius: 9px; }
+QMenu::item:selected { background: $hover_menu; color: $text; }
+QMenu::item:disabled { color: $dim; }
+QMenu::separator { height: 1px; background: $border; margin: 4px 8px; }
+QLineEdit, QComboBox, QSpinBox { background: $surface; border: 1px solid $border_soft;
+    border-radius: 7px; padding: 4px 9px; min-height: 20px; color: $text;
+    selection-background-color: $sel_input_bg; selection-color: $sel_fg; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: $focus; }
+QLineEdit:disabled, QComboBox:disabled { color: $dim; background: $surface_dim; }
+QComboBox QAbstractItemView { background: $surface; color: $text;
+    selection-background-color: $sel_bg; selection-color: $sel_fg; }
+QPushButton { background: $surface; border: 1px solid $border_soft; border-radius: 7px;
+    padding: 4px 14px; color: $text_soft; min-height: 20px; }
+QPushButton:hover { background: $hover; border-color: $border_strong; }
+QPushButton:pressed { background: $pressed; }
+QPushButton:disabled { color: $dim; background: $surface_alt; border-color: $border; }
+QPushButton#primary { background: $accent; border: 1px solid $accent; color: #ffffff; }
+QPushButton#primary:hover { background: $accent_hover; border-color: $accent_hover; }
+QPushButton#primary:pressed { background: $accent_pressed; }
+QPushButton#primary:disabled { background: $accent_off; border-color: $accent_off; color: #ffffff; }
+QTreeWidget, QListWidget, QTableWidget, QTextBrowser, QPlainTextEdit, QTextEdit {
+    background: $surface; color: $text; border: 1px solid $border; border-radius: 9px; }
 QTreeWidget::item, QListWidget::item { height: 25px; padding-left: 2px; }
-QTreeWidget::item:hover, QListWidget::item:hover { background: #f5f8fc; }
-QTreeWidget::item:selected, QListWidget::item:selected { background: #e8f0fa; color: #1f2328; }
-QHeaderView::section { background: #f8fafc; border: none; border-bottom: 1px solid #e9edf2;
-    color: #6b7280; padding: 6px 8px; }
-QTableWidget { gridline-color: #eef1f5; selection-background-color: #e8f0fa;
-    selection-color: #1f2328; }
-QTabWidget::pane { border: 1px solid #e6eaef; border-radius: 9px; background: #ffffff; top: -1px; }
-QTabBar::tab { background: transparent; color: #6b7280; padding: 6px 15px; margin-right: 2px; }
-QTabBar::tab:selected { color: #3f6ea8; }
-QTabBar::tab:hover { color: #37414b; }
-QProgressBar { border: none; background: #edf1f6; border-radius: 3px; max-height: 6px; }
-QProgressBar::chunk { background: #9dbde0; border-radius: 3px; }
+QTreeWidget::item:hover, QListWidget::item:hover { background: $hover; }
+QTreeWidget::item:selected, QListWidget::item:selected { background: $sel_bg; color: $sel_fg; }
+QHeaderView::section { background: $surface_alt; border: none; border-bottom: 1px solid $border;
+    color: $muted; padding: 6px 8px; }
+QTableWidget { gridline-color: $gridline; selection-background-color: $sel_bg;
+    selection-color: $sel_fg; }
+QTabWidget::pane { border: 1px solid $border; border-radius: 9px; background: $surface; top: -1px; }
+QTabBar::tab { background: transparent; color: $muted; padding: 6px 15px; margin-right: 2px; }
+QTabBar::tab:selected { color: $tab_accent; }
+QTabBar::tab:hover { color: $text_soft; }
+QProgressBar { border: none; background: $progress_bg; border-radius: 3px; max-height: 6px; }
+QProgressBar::chunk { background: $progress; border-radius: 3px; }
 QSplitter::handle { background: transparent; }
-QCheckBox { spacing: 6px; color: #37414b; }
+QCheckBox { spacing: 6px; color: $text_soft; }
 QToolButton { background: transparent; border: 1px solid transparent; border-radius: 6px;
-    padding: 3px 9px; color: #5f6b76; }
-QToolButton:hover { background: #f1f5f9; border-color: #e3e8ee; }
-QLabel#hint { color: #6b7280; }
-QToolButton#chip { background: #eef3f9; border: 1px solid #dbe4ee; border-radius: 10px;
-    padding: 2px 9px; color: #33475b; font-size: 12px; }
-QToolButton#chip:hover { background: #e3ecf6; border-color: #c9d8e8; }
-QToolButton#chipExclude { background: #fdeeee; border: 1px solid #f2d4d4; border-radius: 10px;
-    padding: 2px 9px; color: #a03a3a; font-size: 12px; }
-QToolButton#chipExclude:hover { background: #fbdede; border-color: #e9c2c2; }
-QLabel#filterInfo { color: #3f6ea8; }
-QLabel#title { color: #55606b; }
-"""
+    padding: 3px 9px; color: $tool_fg; }
+QToolButton:hover { background: $tool_hover; border-color: $border_soft; }
+QLabel#hint { color: $muted; }
+QToolButton#chip { background: $chip_bg; border: 1px solid $chip_border; border-radius: 10px;
+    padding: 2px 9px; color: $chip_fg; font-size: 12px; }
+QToolButton#chip:hover { background: $chip_hover; border-color: $chip_border_h; }
+QToolButton#chipExclude { background: $chip2_bg; border: 1px solid $chip2_border;
+    border-radius: 10px; padding: 2px 9px; color: $chip2_fg; font-size: 12px; }
+QToolButton#chipExclude:hover { background: $chip2_hover; border-color: $chip2_border_h; }
+QLabel#filterInfo { color: $tab_accent; }
+QLabel#title { color: $title_fg; }
+QToolTip { background: $tooltip_bg; color: $tooltip_fg; border: 1px solid $border;
+    padding: 3px 6px; }
+""")
+
+CURRENT_DARK = False
+
+
+def current_theme() -> Dict[str, str]:
+    """当前生效的配色 token（绘制时实时取，主题切换后立即生效）。"""
+    return THEMES["dark" if CURRENT_DARK else "light"]
+
+
+def build_stylesheet(dark: bool) -> str:
+    return _STYLE_TEMPLATE.substitute(THEMES["dark" if dark else "light"])
+
+
+def build_palette(dark: bool) -> QPalette:
+    t = THEMES["dark" if dark else "light"]
+    roles = QPalette.ColorRole
+    groups = (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive,
+              QPalette.ColorGroup.Disabled)
+    pal = QPalette()
+    for group in groups:
+        dim = group == QPalette.ColorGroup.Disabled
+        pal.setColor(group, roles.Window, QColor(t["window"]))
+        pal.setColor(group, roles.WindowText, QColor(t["dim"] if dim else t["text"]))
+        pal.setColor(group, roles.Base, QColor(t["surface"]))
+        pal.setColor(group, roles.AlternateBase, QColor(t["alt_base"]))
+        pal.setColor(group, roles.Text, QColor(t["dim"] if dim else t["text"]))
+        pal.setColor(group, roles.Button, QColor(t["surface"]))
+        pal.setColor(group, roles.ButtonText, QColor(t["dim"] if dim else t["text_soft"]))
+        pal.setColor(group, roles.BrightText, QColor("#ffffff"))
+        pal.setColor(group, roles.Highlight, QColor(t["sel_bg"]))
+        pal.setColor(group, roles.HighlightedText, QColor(t["dim"] if dim else t["sel_fg"]))
+        pal.setColor(group, roles.ToolTipBase, QColor(t["tooltip_bg"]))
+        pal.setColor(group, roles.ToolTipText, QColor(t["tooltip_fg"]))
+        pal.setColor(group, roles.PlaceholderText, QColor(t["muted"]))
+        pal.setColor(group, roles.Link, QColor(t["link"]))
+        pal.setColor(group, roles.LinkVisited, QColor(t["link"]))
+        pal.setColor(group, roles.Mid, QColor(t["mid"]))
+        pal.setColor(group, roles.Midlight, QColor(t["border"]))
+        pal.setColor(group, roles.Dark, QColor(t["dark"]))
+        pal.setColor(group, roles.Shadow, QColor(t["shadow"]))
+    return pal
+
+
+def system_is_dark() -> bool:
+    """系统当前是否使用暗色外观；Qt 拿不到时回落到 Windows 注册表。"""
+    try:
+        scheme = QGuiApplication.styleHints().colorScheme()
+    except Exception:                                  # noqa: BLE001
+        scheme = None
+    if scheme is not None and scheme.name == "Dark":
+        return True
+    if scheme is not None and scheme.name == "Light":
+        return False
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+        except OSError:
+            pass
+    return False
+
+
+def apply_theme(app: QApplication, dark: Optional[bool] = None) -> bool:
+    """按系统（或显式指定）明暗外观整体换肤，返回最终是否暗色。"""
+    global CURRENT_DARK
+    if dark is None:
+        dark = system_is_dark()
+    CURRENT_DARK = bool(dark)
+    app.setStyle("Fusion")                       # 统一按调色板绘制滚动条/控件
+    app.setPalette(build_palette(CURRENT_DARK))
+    app.setStyleSheet(build_stylesheet(CURRENT_DARK))
+    return CURRENT_DARK
 
 MONO_CANDIDATES = ("SF Mono", "Menlo", "Consolas", "DejaVu Sans Mono", "Monaco", "Courier New")
 UI_CANDIDATES = ("PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC")
@@ -175,8 +307,6 @@ class PreviewEdit(QPlainTextEdit):
         self.blockCountChanged.connect(self._update_width)
         self.updateRequest.connect(self._on_update)
         self._update_width()
-        self._gutter_bg = QColor("#f8fafc")
-        self._gutter_fg = QColor("#b3b9c0")
         self._loading_more = False
         self._line_offset = 0
         self.verticalScrollBar().valueChanged.connect(self._check_bottom)
@@ -205,14 +335,15 @@ class PreviewEdit(QPlainTextEdit):
                                        self.line_number_area_width(), cr.height()))
 
     def paint_line_numbers(self, event) -> None:
+        t = current_theme()
         painter = QPainter(self._gutter)
-        painter.fillRect(event.rect(), self._gutter_bg)
+        painter.fillRect(event.rect(), QColor(t["gutter_bg"]))
         block = self.firstVisibleBlock()
         num = block.blockNumber()
         offset = self.contentOffset()
         top = self.blockBoundingGeometry(block).translated(offset).top()
         bottom = top + self.blockBoundingRect(block).height()
-        painter.setPen(self._gutter_fg)
+        painter.setPen(QColor(t["gutter_fg"]))
         font = self.font()
         font.setPointSize(max(9, font.pointSize() - 2))
         painter.setFont(font)
@@ -252,6 +383,9 @@ class PreviewEdit(QPlainTextEdit):
             act2 = menu.addAction(f'排除含「{short}」的行')
             act2.triggered.connect(lambda: self.excludeRequested.emit(sel))
         menu.exec(event.globalPos())
+
+    def refresh_theme(self) -> None:
+        self._gutter.update()
 
     def set_line_offset(self, offset: int) -> None:
         self._line_offset = max(0, int(offset))
@@ -604,7 +738,7 @@ class FileBrowser(QWidget):
         if not path or path == "__placeholder__":
             return
         menu = QMenu(self)
-        act_reveal = menu.addAction("在 Finder 中显示")
+        act_reveal = menu.addAction(REVEAL_LABEL)
         act_open = menu.addAction("用默认程序打开")
         menu.addSeparator()
         act_copy = menu.addAction("复制路径")
@@ -675,7 +809,7 @@ class DbPanel(QWidget):
         self.btn_clear.clicked.connect(lambda: self.result.setRowCount(0))
         self.btn_export = QPushButton("导出 CSV")
         self.btn_export.clicked.connect(self.export_csv)
-        self.btn_run.setToolTip("执行 SQL（⌘Enter）")
+        self.btn_run.setToolTip(f"执行 SQL（{MOD}+Enter）")
         btns.addWidget(self.btn_run)
         btns.addWidget(self.btn_clear)
         btns.addWidget(self.btn_export)
@@ -721,7 +855,7 @@ class DbPanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, name)
             item.setToolTip("表" if typ == "table" else "视图")
             if typ == "view":
-                item.setForeground(QColor("#6b7280"))
+                item.setForeground(QColor(current_theme()["muted"]))
             self.tables.addItem(item)
         self.db_label.setText(f"{os.path.basename(path)}\n{len(rows)} 张表/视图")
         if self.tables.count():
@@ -912,7 +1046,6 @@ class CoordDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(f"经纬度坐标 · {os.path.basename(getattr(doc, 'path', '') or '')}")
         self.resize(1080, 620)
-        self.setStyleSheet(STYLE)
         self.doc = doc
         self.coords: List[Coord] = []
         self._max_rows = 5000
@@ -1059,7 +1192,6 @@ class MainWindow(QMainWindow):
         self._win_len = 0
         self._last_browse: Optional[str] = None
 
-        self.setStyleSheet(STYLE)
         self._build_ui()
         self._restore_settings()
         self._update_cache_label()
@@ -1346,6 +1478,10 @@ class MainWindow(QMainWindow):
             ("Meta+2", lambda: self.left_tabs.setCurrentIndex(1)),
             ("Meta+3", lambda: self.right_tabs.setCurrentIndex(0)),
             ("Meta+4", lambda: self.right_tabs.setCurrentIndex(1)),
+            ("Ctrl+1", lambda: self.left_tabs.setCurrentIndex(0)),
+            ("Ctrl+2", lambda: self.left_tabs.setCurrentIndex(1)),
+            ("Ctrl+3", lambda: self.right_tabs.setCurrentIndex(0)),
+            ("Ctrl+4", lambda: self.right_tabs.setCurrentIndex(1)),
         ):
             QShortcut(QKeySequence(seq), self, activated=fn)
 
@@ -1355,8 +1491,8 @@ class MainWindow(QMainWindow):
     def _build_menu(self) -> None:
         bar = self.menuBar()
         m_file = bar.addMenu("文件")
-        a1 = QAction("在 Finder 中显示", self)
-        a1.setShortcut(QKeySequence("Meta+Shift+R"))
+        a1 = QAction(REVEAL_LABEL, self)
+        a1.setShortcut(QKeySequence("Meta+Shift+R" if IS_MAC else "Ctrl+Shift+R"))
         a1.triggered.connect(self.reveal_in_finder)
         m_file.addAction(a1)
         a2 = QAction("用默认程序打开", self)
@@ -1635,7 +1771,7 @@ class MainWindow(QMainWindow):
             more = QTreeWidgetItem([f"… 另有 {len(fr.hits) - MAX_TREE_HITS} 条命中未在树中列出",
                                     "", "", "可用 F3 逐个跳转，或导出 CSV/JSON 获取全部"])
             more.setFlags(Qt.ItemFlag.NoItemFlags)
-            more.setForeground(3, QColor("#8a94a0"))
+            more.setForeground(3, QColor(current_theme()["muted"]))
             top.addChild(more)
         self.tree.addTopLevelItem(top)
 
@@ -1722,6 +1858,17 @@ class MainWindow(QMainWindow):
     def _flash(self, msg: str) -> None:
         self.statusBar().showMessage(msg, 4000)
         self.status_label.setText(msg)
+
+    def _on_system_theme_changed(self) -> None:
+        """系统明暗外观切换后刷新那些颜色被烘焙进内容里的控件。"""
+        self.editor.refresh_theme()
+        doc = self.current_doc
+        if doc is None:
+            return
+        if self.current_hit is not None:
+            self._render_detail(doc, self.current_hit)
+        elif not self._doc_terms:
+            self._render_doc_info(doc)
 
     # -- 预览 -----------------------------------------------------------
     def browse_file(self, path: str) -> None:
@@ -1829,11 +1976,15 @@ class MainWindow(QMainWindow):
             elif doc.warning:
                 info += f" · {doc.warning}"
             self.preview_title.setText(info)
-            self.detail.setHtml(
-                f"<b>{self._esc(os.path.basename(doc.path))}</b> — {self._esc(doc.path)}<br>"
-                f"类型 {doc.kind} · 结构单元 {len(doc.segments)} 个 · 大小 {human_size(doc.size)}"
-                + (f"<br><span style='color:#c5221f'>{self._esc(doc.error)}</span>" if doc.error else "")
-                + (f"<br><span style='color:#b06000'>{self._esc(doc.warning)}</span>" if doc.warning else ""))
+            self._render_doc_info(doc)
+
+    def _render_doc_info(self, doc) -> None:
+        t = current_theme()
+        self.detail.setHtml(
+            f"<b>{self._esc(os.path.basename(doc.path))}</b> — {self._esc(doc.path)}<br>"
+            f"类型 {doc.kind} · 结构单元 {len(doc.segments)} 个 · 大小 {human_size(doc.size)}"
+            + (f"<br><span style='color:{t['err_fg']}'>{self._esc(doc.error)}</span>" if doc.error else "")
+            + (f"<br><span style='color:{t['warn_fg']}'>{self._esc(doc.warning)}</span>" if doc.warning else ""))
 
     def _render_windowed(self, doc, hit, text: str) -> None:
         self._windowed = True
@@ -2161,14 +2312,15 @@ class MainWindow(QMainWindow):
         if meta.get("member"):
             rows.append(f"<b>压缩包</b> {self._esc(str(meta.get('archive_name') or ''))} "
                         f"&nbsp; <b>成员</b> {self._esc(str(meta.get('member')))}<br>")
-        ctx = (f"<span style='color:#888'>{self._esc(hit.before)}</span>"
-               f"<span style='background:#fdf0cb;color:#4a3f18'>{self._esc(hit.matched)}</span>"
-               f"<span style='color:#888'>{self._esc(hit.after)}</span>")
+        muted = current_theme()["muted"]
+        ctx = (f"<span style='color:{muted}'>{self._esc(hit.before)}</span>"
+               f"<span style='background:{HIT_BG.name()};color:{HIT_FG.name()}'>{self._esc(hit.matched)}</span>"
+               f"<span style='color:{muted}'>{self._esc(hit.after)}</span>")
         cols = meta.get("columns") or {}
         table_html = ""
         if cols:
             cells = "".join(
-                f"<tr><td style='padding:1px 8px;color:#666'>{self._esc(str(k))}</td>"
+                f"<tr><td style='padding:1px 8px;color:{muted}'>{self._esc(str(k))}</td>"
                 f"<td style='padding:1px 8px'>{self._esc(str(v))}</td></tr>"
                 for k, v in list(cols.items())[:10])
             table_html = f"<table cellspacing=0 cellpadding=0>{cells}</table>"
@@ -2238,7 +2390,12 @@ class MainWindow(QMainWindow):
         path = self._fs_path(self._current_target_path())
         if not path or not os.path.exists(path):
             return
-        subprocess.Popen(["open", path] if sys.platform == "darwin" else ["xdg-open", path])
+        if IS_MAC:
+            subprocess.Popen(["open", path])
+        elif IS_WIN:
+            os.startfile(path)                       # noqa: S606 — 交给系统默认程序
+        else:
+            subprocess.Popen(["xdg-open", path])
 
     def reveal_in_finder(self) -> None:
         path = self._fs_path(self._current_target_path())
@@ -2345,7 +2502,8 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "关于 FileGrep",
                           f"<b>FileGrep {__version__}</b><br>全格式检索 / 浏览 / 数据库查询"
                           f"<br><br><b>解析后端</b><br><pre>{self._esc(txt)}</pre>"
-                          "<br>⌘F 正则 · ⌘L 目录 · F3 下一个 · ⌘Shift+R 在 Finder 显示 · ⌘1/⌘2 切页")
+                          f"<br>{MOD}+F 正则 · {MOD}+L 目录 · F3 下一个 · "
+                          f"{MOD}+Shift+R {REVEAL_LABEL} · {MOD}+1/{MOD}+2 切页")
 
     def apply_filter(self, text: str) -> None:
         """结果列表过滤：空格分隔多个词（AND），以 - 或 ! 开头表示排除。"""
@@ -2385,7 +2543,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("filegrep")
+    apply_theme(app)
     win = MainWindow()
+    def _follow_system(*_args) -> None:
+        apply_theme(app)
+        win._on_system_theme_changed()
+    QGuiApplication.styleHints().colorSchemeChanged.connect(_follow_system)
     for a in argv:
         if os.path.exists(a):
             win.path_edit.setText(os.path.abspath(a))
